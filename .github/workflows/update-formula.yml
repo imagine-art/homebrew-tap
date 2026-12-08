@@ -1,0 +1,81 @@
+name: Update formula
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-formula
+  cancel-in-progress: false
+
+env:
+  PACKAGE: "@imagineartofficial/mcp"
+  FORMULA: Formula/imagineart.rb
+
+jobs:
+  update:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@b5774e604ae5b43db5b6eb59a831cb604f1ce660 # 2026.12.07.1
+
+      - name: Check npm for a newer version
+        id: check
+        run: |
+          set -euo pipefail
+          latest="$(npm view "$PACKAGE" version)"
+          current="$(sed -nE 's|^  url ".*/mcp-([^"]+)\.tgz"$|\1|p' "$FORMULA")"
+          # The version lands in a sed expression and a commit message, so accept plain semver only.
+          [[ "$latest" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "::error::unexpected npm version '$latest'"; exit 1; }
+          echo "current=$current latest=$latest"
+          newest="$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n 1)"
+          if [[ "$latest" != "$current" && "$newest" == "$latest" ]]; then
+            echo "version=$latest" >> "$GITHUB_OUTPUT"
+          else
+            echo "imagineart $current is already up to date"
+          fi
+
+      - name: Update url and sha256
+        if: steps.check.outputs.version
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          url="$(npm view "$PACKAGE@$VERSION" dist.tarball)"
+          integrity="$(npm view "$PACKAGE@$VERSION" dist.integrity)"
+          [[ "$url" == "https://registry.npmjs.org/@imagineartofficial/mcp/-/mcp-$VERSION.tgz" ]] || { echo "::error::unexpected tarball url $url"; exit 1; }
+          curl -fsSL -o pkg.tgz "$url"
+          [[ "sha512-$(openssl dgst -sha512 -binary pkg.tgz | base64)" == "$integrity" ]] || { echo "::error::tarball does not match npm integrity"; exit 1; }
+          sha256="$(shasum -a 256 pkg.tgz | cut -d ' ' -f 1)"
+          rm pkg.tgz
+          sed -i '' -E \
+            -e "s|^  url \".*\"$|  url \"$url\"|" \
+            -e "s|^  sha256 \".*\"$|  sha256 \"$sha256\"|" \
+            "$FORMULA"
+          git diff
+
+      - name: Audit and test install
+        if: steps.check.outputs.version
+        run: |
+          set -euo pipefail
+          brew audit --strict --online imagine-art/tap/imagineart
+          brew install --build-from-source imagine-art/tap/imagineart
+          brew test imagine-art/tap/imagineart
+
+      - name: Commit
+        if: steps.check.outputs.version
+        env:
+          VERSION: ${{ steps.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$FORMULA"
+          git commit -m "imagineart $VERSION"
+          git push
